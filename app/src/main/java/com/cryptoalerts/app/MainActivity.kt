@@ -32,6 +32,7 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -84,12 +85,20 @@ fun HomeScreen() {
     val running by LivePrices.running.collectAsStateWithLifecycle()
     val connected by LivePrices.connected.collectAsStateWithLifecycle()
     var editing by remember { mutableStateOf<Alert?>(null) }
+    val update by Updater.state.collectAsStateWithLifecycle()
+    val scope = rememberCoroutineScope()
+    LaunchedEffect(Unit) { Updater.check() }
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
         topBar = {
             TopAppBar(
-                title = { Text("Crypto Alerts", fontWeight = FontWeight.Bold) },
+                title = {
+                    Column {
+                        Text("Crypto Alerts", fontWeight = FontWeight.Bold)
+                        Text("Build ${Updater.currentBuild}", fontSize = 12.sp, color = Color.Gray)
+                    }
+                },
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background)
             )
         },
@@ -103,6 +112,9 @@ fun HomeScreen() {
             StatusCard(running, connected, onToggle = {
                 if (running) PriceService.stop(ctx) else PriceService.start(ctx)
             })
+            UpdateCard(update,
+                onCheck = { scope.launch { Updater.check() } },
+                onInstall = { r -> scope.launch { Updater.install(ctx, r) } })
             BatteryHint()
             Spacer(Modifier.height(12.dp))
             if (alerts.isEmpty()) {
@@ -375,5 +387,32 @@ fun Picker(label: String, current: String, options: List<String>, onPick: (Int) 
                 }
             }
         }
+    }
+}
+
+@Composable
+fun UpdateCard(state: Updater.State, onCheck: () -> Unit, onInstall: (Updater.Release) -> Unit) {
+    when (state) {
+        is Updater.State.Available, is Updater.State.Downloading -> {
+            Spacer(Modifier.height(8.dp))
+            Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF1B3A2F))) {
+                Column(Modifier.fillMaxWidth().padding(16.dp)) {
+                    if (state is Updater.State.Available) {
+                        Text("🚀 Update available: build ${state.release.build}", fontWeight = FontWeight.Bold)
+                        if (state.release.notes.isNotBlank())
+                            Text(state.release.notes, fontSize = 13.sp, color = Color.LightGray)
+                        Spacer(Modifier.height(8.dp))
+                        Button(onClick = { onInstall(state.release) }) { Text("Update now") }
+                    } else if (state is Updater.State.Downloading) {
+                        Text("Downloading update… ${state.percent}%")
+                        Spacer(Modifier.height(6.dp))
+                        LinearProgressIndicator(progress = { state.percent / 100f }, modifier = Modifier.fillMaxWidth())
+                    }
+                }
+            }
+        }
+        is Updater.State.Error -> TextButton(onClick = onCheck) { Text("${state.message} · tap to retry", color = Color.Gray) }
+        is Updater.State.UpToDate -> TextButton(onClick = onCheck) { Text("✓ Up to date · check again", color = Color.Gray, fontSize = 13.sp) }
+        else -> {}
     }
 }
