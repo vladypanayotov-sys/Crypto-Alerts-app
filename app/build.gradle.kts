@@ -4,6 +4,10 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
+// Every GitHub build gets a higher number, so the app can tell when a newer one exists
+val buildNumber = (System.getenv("GITHUB_RUN_NUMBER") ?: "1").toInt()
+val keystoreFile = rootProject.file("signing/app.keystore")
+
 android {
     namespace = "com.cryptoalerts.app"
     compileSdk = 35
@@ -12,11 +16,27 @@ android {
         applicationId = "com.cryptoalerts.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = buildNumber
+        versionName = "1.$buildNumber"
+        buildConfigField("String", "UPDATE_REPO", "\"vladypanayotov-sys/Crypto-Alerts-app\"")
+    }
+
+    signingConfigs {
+        // Same key for every build, so new versions install over old ones
+        if (keystoreFile.exists()) {
+            create("fixed") {
+                storeFile = keystoreFile
+                storePassword = "android"
+                keyAlias = "cryptoalerts"
+                keyPassword = "android"
+            }
+        }
     }
 
     buildTypes {
+        debug {
+            signingConfigs.findByName("fixed")?.let { signingConfig = it }
+        }
         release {
             isMinifyEnabled = false
         }
@@ -30,6 +50,7 @@ android {
     }
     buildFeatures {
         compose = true
+        buildConfig = true
     }
 }
 
