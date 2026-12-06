@@ -70,21 +70,20 @@ class MainActivity : ComponentActivity() {
                     surface = Color(0xFF1E222D),
                     surfaceVariant = Color(0xFF2A2E39)
                 )
-            ) { HomeScreen() }
+            ) { App() }
         }
     }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun HomeScreen() {
+fun HomeScreen(onOpen: (Screen) -> Unit, onEdit: (Alert) -> Unit) {
     val ctx = LocalContext.current
     val alerts by AlertStore.alerts.collectAsStateWithLifecycle()
     val prices by LivePrices.prices.collectAsStateWithLifecycle()
     val statuses by LivePrices.status.collectAsStateWithLifecycle()
     val running by LivePrices.running.collectAsStateWithLifecycle()
     val connected by LivePrices.connected.collectAsStateWithLifecycle()
-    var editing by remember { mutableStateOf<Alert?>(null) }
     val update by Updater.state.collectAsStateWithLifecycle()
     val scope = rememberCoroutineScope()
     LaunchedEffect(Unit) { Updater.check() }
@@ -104,7 +103,7 @@ fun HomeScreen() {
         },
         floatingActionButton = {
             FloatingActionButton(onClick = {
-                editing = Alert(symbol = "BTCUSDT", rule = Rule.BACKBURNER, level = 30.0, timeframe = "1h")
+                onEdit(Alert(symbol = "BTCUSDT", rule = Rule.BACKBURNER, level = 30.0, timeframe = "1h"))
             }) { Icon(Icons.Default.Add, "Add alert") }
         }
     ) { pad ->
@@ -112,6 +111,10 @@ fun HomeScreen() {
             StatusCard(running, connected, onToggle = {
                 if (running) PriceService.stop(ctx) else PriceService.start(ctx)
             })
+            Spacer(Modifier.height(8.dp))
+            MenuCard("🧭", "Trend Compass", "Which coins are trending up or down on each timeframe") { onOpen(Screen.COMPASS) }
+            Spacer(Modifier.height(8.dp))
+            MenuCard("🔦", "In the Spotlight", "Coin trend in its USDT/USDC pair vs its BTC pair") { onOpen(Screen.SPOTLIGHT) }
             UpdateCard(update,
                 onCheck = { scope.launch { Updater.check() } },
                 onInstall = { r -> scope.launch { Updater.install(ctx, r) } })
@@ -127,7 +130,7 @@ fun HomeScreen() {
                 items(alerts, key = { it.id }) { a ->
                     AlertRow(
                         a, prices[a.symbol], statuses[a.id],
-                        onClick = { editing = a },
+                        onClick = { onEdit(a) },
                         onToggle = { on ->
                             AlertStore.upsert(ctx, a.copy(enabled = on, lastFiredCandle = 0))
                             if (on && !running) PriceService.start(ctx)
@@ -137,19 +140,6 @@ fun HomeScreen() {
                 }
             }
         }
-    }
-
-    editing?.let { draft ->
-        AlertDialogEditor(
-            initial = draft,
-            onDismiss = { SoundPlayer.stop(); editing = null },
-            onSave = { saved ->
-                SoundPlayer.stop()
-                AlertStore.upsert(ctx, saved.copy(lastFiredCandle = 0))
-                if (saved.enabled && !running) PriceService.start(ctx)
-                editing = null
-            }
-        )
     }
 }
 
@@ -241,10 +231,13 @@ fun AlertDialogEditor(initial: Alert, onDismiss: () -> Unit, onSave: (Alert) -> 
     fun chooseRule(r: Rule) {
         val wasRsi = rule.hasIdeal
         rule = r
-        if (r == Rule.BACKBURNER && timeframe !in BB_PAIRS.keys) timeframe = "1h"
-        if (r != Rule.BACKBURNER && timeframe !in TIMEFRAMES) timeframe = "15m"
-        if (r.hasIdeal && !wasRsi) levelText = "30"          // RSI oversold level
-        if (!r.hasIdeal && wasRsi) levelText = ""
+        if (r.isBackBurner && timeframe !in BB_PAIRS.keys) timeframe = "1h"
+        if (!r.isBackBurner && timeframe !in TIMEFRAMES) timeframe = "15m"
+        when {
+            r == Rule.BEAR_BACKBURNER -> levelText = "70"     // RSI overbought level
+            r.hasIdeal -> levelText = "30"                    // RSI oversold level
+            wasRsi -> levelText = ""
+        }
     }
 
     val level = levelText.replace(",", ".").toDoubleOrNull()
@@ -275,13 +268,19 @@ fun AlertDialogEditor(initial: Alert, onDismiss: () -> Unit, onSave: (Alert) -> 
                 Picker("Condition", rule.label, Rule.entries.map { it.label }) { i -> chooseRule(Rule.entries[i]) }
 
                 when (rule) {
-                    Rule.BACKBURNER -> {
+                    Rule.BACKBURNER, Rule.BEAR_BACKBURNER -> {
+                        val bull = rule == Rule.BACKBURNER
                         val keys = BB_PAIRS.keys.toList()
-                        Picker("Trend → oversold timeframe", bbLabel(timeframe), keys.map { bbLabel(it) }) { i -> timeframe = keys[i] }
-                        NumField("RSI oversold below", levelText) { levelText = it }
+                        Picker(
+                            if (bull) "Trend → oversold timeframe" else "Trend → overbought timeframe",
+                            bbLabel(timeframe, bull), keys.map { bbLabel(it, bull) }
+                        ) { i -> timeframe = keys[i] }
+                        NumField(if (bull) "RSI oversold below" else "RSI overbought above", levelText) { levelText = it }
                         Text(
-                            "Fires when the trend timeframe is in an uptrend (price and EMA12 above EMA21) and " +
-                                "the lower timeframe RSI goes oversold. ⭐ Ideal when price also touches the trend EMA12.",
+                            if (bull) "Fires when the trend timeframe is in an uptrend (price and EMA12 above EMA21) and " +
+                                "the lower timeframe RSI goes oversold — a likely higher low. ⭐ Ideal when price also dips to the trend EMA12."
+                            else "Fires when the trend timeframe is in a downtrend (price and EMA12 below EMA21) and " +
+                                "the lower timeframe RSI goes overbought — the bounce likely ends in a lower high. ⭐ Ideal when price also reaches the trend EMA12.",
                             fontSize = 12.sp, color = Color.Gray
                         )
                     }
@@ -302,7 +301,7 @@ fun AlertDialogEditor(initial: Alert, onDismiss: () -> Unit, onSave: (Alert) -> 
                 SoundChooser("Sound", soundName, soundUri) { u, n -> soundUri = u; soundName = n }
                 if (rule.hasIdeal) {
                     SoundChooser(
-                        if (rule == Rule.BACKBURNER) "⭐ Ideal sound (touching EMA12)" else "⭐ Strong sound (teens)",
+                        if (rule.isBackBurner) "⭐ Ideal sound (touching EMA12)" else "⭐ Strong sound (teens)",
                         soundName2, soundUri2 ?: soundUri
                     ) { u, n -> soundUri2 = u; soundName2 = n }
                 }
