@@ -35,6 +35,7 @@ object Updater {
     val currentBuild: Int get() = BuildConfig.VERSION_CODE
 
     suspend fun check() {
+        if (state.value is State.Checking || state.value is State.Downloading) return
         state.value = State.Checking
         state.value = withContext(Dispatchers.IO) {
             try {
