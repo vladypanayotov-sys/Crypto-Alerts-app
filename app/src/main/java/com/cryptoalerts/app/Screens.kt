@@ -27,6 +27,7 @@ import kotlinx.coroutines.CancellationException
 
 private val Bull = Color(0xFF26A69A)
 private val Bear = Color(0xFFEF5350)
+private val Bounce = Color(0xFFFFB300)
 
 enum class Screen { HOME, COMPASS, SPOTLIGHT }
 
@@ -113,7 +114,7 @@ private fun ModeButtons(left: String, right: String, leftSelected: Boolean, onLe
 }
 
 @Composable
-private fun ModeBox(text: String, selected: Boolean, color: Color, modifier: Modifier, onClick: () -> Unit) {
+private fun ModeBox(text: String, selected: Boolean, color: Color, modifier: Modifier, onClick: () -> Unit, fontSize: Int = 18) {
     val shape = RoundedCornerShape(12.dp)
     Box(
         modifier.height(58.dp).clip(shape)
@@ -122,7 +123,8 @@ private fun ModeBox(text: String, selected: Boolean, color: Color, modifier: Mod
             .clickable(onClick = onClick),
         contentAlignment = Alignment.Center
     ) {
-        Text(text, fontWeight = FontWeight.Bold, fontSize = 18.sp, color = if (selected) Color.White else color)
+        Text(text, fontWeight = FontWeight.Bold, fontSize = fontSize.sp, textAlign = TextAlign.Center,
+            lineHeight = (fontSize + 2).sp, color = if (selected) Color.White else color)
     }
 }
 
@@ -280,24 +282,33 @@ fun CompassScreen(onBack: () -> Unit, onAddAlert: (Alert) -> Unit) {
 
 @Composable
 fun SpotlightScreen(onBack: () -> Unit, onAddAlert: (Alert) -> Unit) {
-    var up by rememberSaveable { mutableStateOf(true) }
+    // 0 = Uptrend, 1 = Downtrend ⭐ potential bounce, 2 = Downtrend
+    var mode by rememberSaveable { mutableIntStateOf(0) }
     var tfLabel by rememberSaveable { mutableStateOf<String?>(null) }
     var refresh by remember { mutableIntStateOf(0) }
     val tf = SCAN_TFS.firstOrNull { it.label == tfLabel }
     val scan = rememberScan(tf, refresh) { t, force, p -> Scanner.spotlight(t, force, p) }
+    val modeColor = when (mode) { 0 -> Bull; 1 -> Bounce; else -> Bear }
 
     PageScaffold("🔦 In the Spotlight", onBack, onRefresh = if (tf != null) ({ refresh += 1 }) else null) {
-        ModeButtons("Uptrend", "Downtrend", up, { up = true }, { up = false })
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            ModeBox("Uptrend", mode == 0, Bull, Modifier.weight(1f), { mode = 0 }, fontSize = 15)
+            ModeBox("Downtrend\n⭐ Potential bounce", mode == 1, Bounce, Modifier.weight(1f), { mode = 1 }, fontSize = 13)
+            ModeBox("Downtrend", mode == 2, Bear, Modifier.weight(1f), { mode = 2 }, fontSize = 15)
+        }
         Spacer(Modifier.height(12.dp))
         TimeframeGrid(tf) { tfLabel = it.label }
         Spacer(Modifier.height(10.dp))
 
         when {
             tf == null -> Hint(
-                if (up) "Uptrend: coins in an uptrend on BOTH their USDT/USDC chart and their BTC chart — " +
-                    "solid trending foundations. Pick a timeframe."
-                else "Downtrend: alts in a confirmed downtrend on their USDT/USDC chart whose BTC chart " +
-                    "does NOT confirm the downtrend — strong against BTC, a potential reversal. Pick a timeframe."
+                when (mode) {
+                    0 -> "Uptrend: coins in an uptrend on BOTH their USDT/USDC chart and their BTC chart — " +
+                        "solid trending foundations. Pick a timeframe."
+                    1 -> "Downtrend ⭐ Potential bounce: alts in a confirmed downtrend on their USDT/USDC chart whose " +
+                        "BTC chart does NOT confirm the downtrend — strong against BTC, a potential reversal. Pick a timeframe."
+                    else -> "Downtrend: coins in a downtrend on BOTH their USDT/USDC chart and their BTC chart. Pick a timeframe."
+                }
             )
             scan.loading -> ScanProgress(scan.done, scan.total)
             scan.error != null -> Hint(scan.error)
@@ -306,15 +317,23 @@ fun SpotlightScreen(onBack: () -> Unit, onAddAlert: (Alert) -> Unit) {
                 // Downtrend (potential reversal): confirmed DOWNTREND on the USDT/USDC chart,
                 // but the BTC chart does NOT confirm the downtrend (up or sideways) = strong vs BTC.
                 // Strongest = biggest gap between the BTC chart and the USD chart.
-                val all = if (up) scan.items.filter { it.usdTrend == Trend.UP && it.btcTrend == Trend.UP }
-                    .sortedByDescending { it.usdDist + it.btcDist }
-                else scan.items.filter { it.usdTrend == Trend.DOWN && it.btcTrend != Trend.DOWN }
-                    .sortedByDescending { it.btcDist - it.usdDist }
+                // Downtrend: down on BOTH charts, strongest = furthest below EMA21 on both combined.
+                val all = when (mode) {
+                    0 -> scan.items.filter { it.usdTrend == Trend.UP && it.btcTrend == Trend.UP }
+                        .sortedByDescending { it.usdDist + it.btcDist }
+                    1 -> scan.items.filter { it.usdTrend == Trend.DOWN && it.btcTrend != Trend.DOWN }
+                        .sortedByDescending { it.btcDist - it.usdDist }
+                    else -> scan.items.filter { it.usdTrend == Trend.DOWN && it.btcTrend == Trend.DOWN }
+                        .sortedBy { it.usdDist + it.btcDist }
+                }
                 val list = all.take(Scanner.TOP)
                 Text(
-                    if (up) "Top ${list.size} strongest: up on both USD and BTC charts · ${tf.label}"
-                    else "Top ${list.size} potential reversals: USD downtrend, BTC not · ${tf.label}",
-                    fontWeight = FontWeight.Bold, color = if (up) Bull else Bear
+                    when (mode) {
+                        0 -> "Top ${list.size} strongest: up on both USD and BTC charts · ${tf.label}"
+                        1 -> "Top ${list.size} ⭐ potential bounces: USD downtrend, BTC not · ${tf.label}"
+                        else -> "Top ${list.size} strongest: down on both USD and BTC charts · ${tf.label}"
+                    },
+                    fontWeight = FontWeight.Bold, color = modeColor
                 )
                 Text("${all.size} of ${scan.items.size} coins (market cap ≥ \$20M) match · tap a coin to set an alert",
                     fontSize = 12.sp, color = Color.Gray)
