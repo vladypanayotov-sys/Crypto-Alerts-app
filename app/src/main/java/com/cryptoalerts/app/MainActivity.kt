@@ -44,6 +44,8 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 
 private val Green = Color(0xFF26A69A)
@@ -86,7 +88,8 @@ fun HomeScreen(onOpen: (Screen) -> Unit, onEdit: (Alert) -> Unit) {
     val connected by LivePrices.connected.collectAsStateWithLifecycle()
     val update by Updater.state.collectAsStateWithLifecycle()
     val scope = rememberCoroutineScope()
-    LaunchedEffect(Unit) { Updater.check() }
+    // Check for a new build every time the app comes to the front, not only on a cold start
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { scope.launch { Updater.check() } }
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
@@ -412,6 +415,7 @@ fun UpdateCard(state: Updater.State, onCheck: () -> Unit, onInstall: (Updater.Re
         }
         is Updater.State.Error -> TextButton(onClick = onCheck) { Text("${state.message} · tap to retry", color = Color.Gray) }
         is Updater.State.UpToDate -> TextButton(onClick = onCheck) { Text("✓ Up to date · check again", color = Color.Gray, fontSize = 13.sp) }
+        is Updater.State.Checking -> Text("Checking for updates…", color = Color.Gray, fontSize = 13.sp, modifier = Modifier.padding(12.dp))
         else -> {}
     }
 }
