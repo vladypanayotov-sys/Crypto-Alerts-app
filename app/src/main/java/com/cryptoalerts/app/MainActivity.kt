@@ -89,7 +89,10 @@ fun HomeScreen(onOpen: (Screen) -> Unit, onEdit: (Alert) -> Unit) {
     val update by Updater.state.collectAsStateWithLifecycle()
     val scope = rememberCoroutineScope()
     // Check for a new build every time the app comes to the front, not only on a cold start
-    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { scope.launch { Updater.check() } }
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
+        PriceService.ensureRunning(ctx)   // Live comes back on by itself unless the user tapped Stop
+        scope.launch { Updater.check() }
+    }
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
@@ -250,7 +253,30 @@ fun AlertDialogEditor(initial: Alert, onDismiss: () -> Unit, onSave: (Alert) -> 
             !it.endsWith("ETH") && !it.endsWith("EUR") && !it.endsWith("FDUSD")
         ) it + "USDT" else it
     }
-    val valid = cleanSymbol.length >= 5 &&
+    // Is this pair traded on Binance, and what is its market cap?
+    var coinInfo by remember { mutableStateOf<String?>(null) }
+    var notTraded by remember { mutableStateOf(false) }
+    LaunchedEffect(cleanSymbol) {
+        coinInfo = null; notTraded = false
+        if (cleanSymbol.length < 5) return@LaunchedEffect
+        kotlinx.coroutines.delay(500)
+        try {
+            val m = Scanner.find(cleanSymbol)
+            notTraded = m == null
+            coinInfo = when {
+                m == null -> "⚠ $cleanSymbol is not traded on Binance"
+                m.marketCap <= 0 -> "✓ Traded on Binance · market cap unknown"
+                m.marketCap < Scanner.MIN_MARKET_CAP -> "⚠ Market cap only \$${"%,.0f".format(m.marketCap / 1e6)}M — below \$20M"
+                else -> "✓ Traded on Binance · market cap \$${"%,.0f".format(m.marketCap / 1e6)}M"
+            }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            coinInfo = null // no connection: don't block saving
+        }
+    }
+
+    val valid = cleanSymbol.length >= 5 && !notTraded &&
         (!rule.needsLevel || (level != null && level > 0)) &&
         (rule != Rule.SUPERSTACK || (level2 != null && level2 > 0))
 
@@ -266,7 +292,12 @@ fun AlertDialogEditor(initial: Alert, onDismiss: () -> Unit, onSave: (Alert) -> 
                     value = symbol, onValueChange = { symbol = it },
                     label = { Text("Coin (e.g. BTC, ETHUSDT)") }, singleLine = true,
                     keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Characters),
-                    supportingText = { if (cleanSymbol != symbol.trim().uppercase() && cleanSymbol.isNotEmpty()) Text("Will use $cleanSymbol") }
+                    supportingText = {
+                        Column {
+                            if (cleanSymbol != symbol.trim().uppercase() && cleanSymbol.isNotEmpty()) Text("Will use $cleanSymbol")
+                            coinInfo?.let { Text(it, color = if (it.startsWith("✓")) Green else Red) }
+                        }
+                    }
                 )
                 Picker("Condition", rule.label, Rule.entries.map { it.label }) { i -> chooseRule(Rule.entries[i]) }
 
