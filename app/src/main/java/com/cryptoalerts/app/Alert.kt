@@ -9,7 +9,8 @@ import java.util.UUID
 
 /** The conditions the app can watch for. */
 enum class Rule(val label: String, val needsLevel: Boolean, val usesTimeframe: Boolean) {
-    BACKBURNER("BackBurner (higher low)", true, true),
+    BACKBURNER("Bull BackBurner (higher low)", true, true),
+    BEAR_BACKBURNER("Bear BackBurner (lower high)", true, true),
     SUPERSTACK("SuperStack (all TFs oversold)", true, false),
     PRICE_ABOVE("Price crosses above level", true, false),
     PRICE_BELOW("Price crosses below level", true, false),
@@ -28,12 +29,14 @@ enum class Rule(val label: String, val needsLevel: Boolean, val usesTimeframe: B
         this == CLOSE_ABOVE || this == CLOSE_BELOW
 
     /** Rules with a second "ideal / strong" sound. */
-    val hasIdeal: Boolean get() = this == BACKBURNER || this == SUPERSTACK
+    val hasIdeal: Boolean get() = this == BACKBURNER || this == BEAR_BACKBURNER || this == SUPERSTACK
+
+    val isBackBurner: Boolean get() = this == BACKBURNER || this == BEAR_BACKBURNER
 }
 
 val TIMEFRAMES = listOf("1m", "3m", "5m", "15m", "30m", "1h", "2h", "4h", "1d", "1w")
 
-/** BackBurner: trend timeframe -> the lower timeframe whose oversold RSI marks the higher low. */
+/** BackBurner: trend timeframe -> the lower timeframe whose RSI extreme marks the higher low (Bull) or lower high (Bear). */
 val BB_PAIRS = linkedMapOf(
     "1h" to "5m",
     "4h" to "15m",
@@ -51,13 +54,14 @@ fun tfName(tf: String) = when (tf) {
     else -> tf
 }
 
-fun bbLabel(high: String) = "${tfName(high)} uptrend · ${tfName(BB_PAIRS[high] ?: "")} oversold"
+fun bbLabel(high: String, bull: Boolean = true) =
+    "${tfName(high)} ${if (bull) "uptrend" else "downtrend"} · ${tfName(BB_PAIRS[high] ?: "")} ${if (bull) "oversold" else "overbought"}"
 
 data class Alert(
     val id: String = UUID.randomUUID().toString(),
     val symbol: String,            // e.g. BTCUSDT
     val rule: Rule,
-    val level: Double = 0.0,       // price level; % for BIG_CANDLE; RSI oversold level for BackBurner/SuperStack
+    val level: Double = 0.0,       // price level; % for BIG_CANDLE; RSI level for BackBurner (Bull: oversold, Bear: overbought) and SuperStack
     val level2: Double = 20.0,     // SuperStack: "teens" level for the strong signal
     val timeframe: String = "15m", // BackBurner: the trend (higher) timeframe
     val soundUri: String? = null,  // null = default alarm sound
@@ -70,13 +74,14 @@ data class Alert(
     /** All Binance candle streams this alert needs. */
     val intervals: List<String>
         get() = when (rule) {
-            Rule.BACKBURNER -> listOf(BB_PAIRS[timeframe] ?: "5m", timeframe)
+            Rule.BACKBURNER, Rule.BEAR_BACKBURNER -> listOf(BB_PAIRS[timeframe] ?: "5m", timeframe)
             Rule.SUPERSTACK -> SS_TFS
             else -> listOf(if (rule.usesTimeframe) timeframe else "1m")
         }
 
     fun describe(): String = when (rule) {
-        Rule.BACKBURNER -> "BackBurner · ${bbLabel(timeframe)} · RSI < ${fmt(level)}"
+        Rule.BACKBURNER -> "Bull BackBurner · ${bbLabel(timeframe)} · RSI < ${fmt(level)}"
+        Rule.BEAR_BACKBURNER -> "Bear BackBurner · ${bbLabel(timeframe, false)} · RSI > ${fmt(level)}"
         Rule.SUPERSTACK -> "SuperStack · 7 TFs RSI < ${fmt(level)} · strong < ${fmt(level2)}"
         else -> buildString {
             append(rule.label)
