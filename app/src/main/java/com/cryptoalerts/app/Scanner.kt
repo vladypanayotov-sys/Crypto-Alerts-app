@@ -33,26 +33,47 @@ val SCAN_TFS = listOf(
     ScanTf("6M", "1M", 6, 1000), ScanTf("12M", "1M", 12, 1000)
 )
 
-data class Market(val symbol: String, val base: String, val quote: String, val price: Double, val change: Double, val quoteVolume: Double)
+data class Market(
+    val symbol: String, val base: String, val quote: String,
+    val price: Double, val change: Double, val quoteVolume: Double,
+    val marketCap: Double // in USD; 0 when Binance gives no supply data
+)
 
-data class CoinTrend(val base: String, val symbol: String, val price: Double, val change: Double, val trend: Trend, val distPct: Double)
+data class CoinTrend(
+    val base: String, val symbol: String, val price: Double, val change: Double,
+    val marketCap: Double, val trend: Trend, val distPct: Double
+)
 
 data class PairTrend(
     val base: String, val usdSymbol: String, val btcSymbol: String,
-    val price: Double, val change: Double, val usdTrend: Trend, val btcTrend: Trend
+    val price: Double, val change: Double, val marketCap: Double,
+    val usdTrend: Trend, val btcTrend: Trend, val usdDist: Double, val btcDist: Double
 )
 
-/** Reads market data for every coin on Binance (free, no account) and works out each coin's trend. */
+/** Reads market data for coins on Binance (free, no account) and works out each coin's trend. */
 object Scanner {
     private const val API = "https://data-api.binance.vision/api/v3"
+    // Binance's own coin list: trading status + circulating supply (for market cap)
+    private const val PRODUCTS = "https://www.binance.com/bapi/asset/v2/public/asset-service/product/get-products?includeEtf=false"
     private const val CACHE_MS = 3 * 60_000L
+
+    /** Only coins with at least this market cap are scanned. */
+    const val MIN_MARKET_CAP = 20_000_000.0
+    /** The biggest coins (by market cap) that are scanned — keeps scans fast. */
+    const val UNIVERSE = 300
+    /** How many coins each list shows: the strongest ones. */
+    const val TOP = 20
+
     private val http = OkHttpClient.Builder().readTimeout(20, TimeUnit.SECONDS).build()
     private val limiter = Semaphore(8)
 
     private val STABLES = setOf(
         "USDT", "USDC", "FDUSD", "TUSD", "USDP", "DAI", "BUSD", "EUR", "EURI", "AEUR", "GBP", "TRY",
-        "BRL", "ARS", "UST", "USTC", "PAXG", "USD1", "XUSD", "BFUSD", "USDE", "RLUSD", "PYUSD"
+        "BRL", "ARS", "UST", "USTC", "PAXG", "USD1", "XUSD", "BFUSD", "USDE", "RLUSD", "PYUSD", "WBTC", "WBETH", "BNSOL"
     )
+
+    /** Binance tags for things that are not crypto coins. */
+    private val NOT_CRYPTO_TAGS = setOf("bStocks", "tCommodities", "stablecoin")
 
     private var markets: List<Market>? = null
     private var marketsAt = 0L
@@ -77,31 +98,53 @@ object Scanner {
         body!!
     }
 
-    /** Every active Binance spot pair quoted in USDT, USDC or BTC. */
+    /** Every Binance spot pair that is currently TRADING and quoted in USDT, USDC or BTC, with market cap. */
     suspend fun markets(force: Boolean = false): List<Market> {
         markets?.let { if (!force && System.currentTimeMillis() - marketsAt < CACHE_MS) return it }
-        val arr = JSONArray(get("$API/ticker/24hr"))
-        val list = ArrayList<Market>()
+        val arr = org.json.JSONObject(get(PRODUCTS)).getJSONArray("data")
+        data class Raw(val sym: String, val base: String, val quote: String, val price: Double, val open: Double, val qv: Double, val supply: Double)
+        val raw = ArrayList<Raw>()
         for (i in 0 until arr.length()) {
             val o = arr.getJSONObject(i)
-            val sym = o.getString("symbol")
-            val quote = listOf("USDT", "USDC", "BTC").firstOrNull { sym.endsWith(it) } ?: continue
-            val base = sym.removeSuffix(quote)
+            if (o.optString("st") != "TRADING") continue          // delisted / halted pairs (e.g. MATIC) are skipped
+            val tags = o.optJSONArray("tags")?.let { t -> (0 until t.length()).map { t.optString(it) } } ?: emptyList()
+            if (tags.any { it in NOT_CRYPTO_TAGS }) continue        // tokenized stocks, commodities, stablecoins
+            val quote = o.optString("q")
+            if (quote != "USDT" && quote != "USDC" && quote != "BTC") continue
+            val base = o.optString("b")
             if (base.isEmpty() || base in STABLES) continue
-            val price = o.optString("lastPrice").toDoubleOrNull() ?: 0.0
-            val qv = o.optString("quoteVolume").toDoubleOrNull() ?: 0.0
-            if (o.optLong("count") <= 0 || price <= 0 || qv <= 0) continue // not trading
-            list += Market(sym, base, quote, price, o.optString("priceChangePercent").toDoubleOrNull() ?: 0.0, qv)
+            val price = o.optString("c").toDoubleOrNull() ?: continue
+            if (price <= 0) continue
+            raw += Raw(o.getString("s"), base, quote, price, o.optString("o").toDoubleOrNull() ?: price,
+                o.optString("qv").toDoubleOrNull() ?: 0.0, o.optDouble("cs", 0.0))
+        }
+        // market cap = circulating supply × USD price (USDT price, else USDC)
+        val usdPrice = HashMap<String, Double>()
+        raw.filter { it.quote == "USDC" }.forEach { usdPrice[it.base] = it.price }
+        raw.filter { it.quote == "USDT" }.forEach { usdPrice[it.base] = it.price }
+        val supply = HashMap<String, Double>()
+        raw.forEach { if (it.supply > 0) supply[it.base] = maxOf(supply[it.base] ?: 0.0, it.supply) }
+        val list = raw.map { r ->
+            val cap = (supply[r.base] ?: 0.0) * (usdPrice[r.base] ?: 0.0)
+            Market(r.sym, r.base, r.quote, r.price, if (r.open > 0) (r.price / r.open - 1) * 100 else 0.0, r.qv, cap)
         }
         markets = list; marketsAt = System.currentTimeMillis()
         return list
     }
 
-    /** One USD pair per coin: USDT if it exists, otherwise USDC. Sorted by trading volume. */
-    private fun usdMarkets(all: List<Market>): List<Market> {
+    /** Looks up one pair for the alert editor: null if Binance does not trade it. */
+    suspend fun find(symbol: String): Market? = markets().firstOrNull { it.symbol == symbol }
+
+    /**
+     * The coins that get scanned: one USD pair per coin (USDT, else USDC),
+     * market cap at least $20M, the 300 biggest by market cap.
+     */
+    private fun universe(all: List<Market>): List<Market> {
         val byBase = all.filter { it.quote != "BTC" }.groupBy { it.base }
         return byBase.values.map { l -> l.firstOrNull { it.quote == "USDT" } ?: l.first() }
-            .sortedByDescending { it.quoteVolume }
+            .filter { it.marketCap >= MIN_MARKET_CAP }
+            .sortedByDescending { it.marketCap }
+            .take(UNIVERSE)
     }
 
     // ---------------------------------------------------------------- candles + trend
@@ -176,10 +219,10 @@ object Scanner {
 
     // ---------------------------------------------------------------- Trend Compass
 
-    /** Trend of every coin (USD pair) on one timeframe. */
+    /** Trend of every scanned coin (USD pair) on one timeframe. */
     suspend fun compass(tf: ScanTf, force: Boolean, progress: (Int, Int) -> Unit): List<CoinTrend> {
         compassCache[tf.label]?.let { (at, l) -> if (!force && System.currentTimeMillis() - at < CACHE_MS) return l }
-        val list = usdMarkets(markets(force))
+        val list = universe(markets(force))
         val done = AtomicInteger(0)
         progress(0, list.size)
         val result = coroutineScope {
@@ -188,7 +231,7 @@ object Scanner {
                     val c = candles(m.symbol, tf)
                     progress(done.incrementAndGet(), list.size)
                     val t = c?.let { trendOf(it.map { x -> x.close }) } ?: return@async null
-                    CoinTrend(m.base, m.symbol, m.price, m.change, t.first, t.second)
+                    CoinTrend(m.base, m.symbol, m.price, m.change, m.marketCap, t.first, t.second)
                 }
             }.awaitAll().filterNotNull()
         }
@@ -198,23 +241,33 @@ object Scanner {
 
     // ---------------------------------------------------------------- In the Spotlight
 
-    /** For coins with both a BTC pair and a USD pair: the trend of each pair on one timeframe. */
+    /**
+     * Each coin's trend against USD (USDT/USDC chart) and against BTC.
+     * Binance has a real BTC pair for only a few coins; for the rest the BTC chart is
+     * calculated from Binance data as coin/USDT ÷ BTC/USDT — the same ratio TradingView shows.
+     */
     suspend fun spotlight(tf: ScanTf, force: Boolean, progress: (Int, Int) -> Unit): List<PairTrend> {
         spotlightCache[tf.label]?.let { (at, l) -> if (!force && System.currentTimeMillis() - at < CACHE_MS) return l }
         val all = markets(force)
-        val btc = all.filter { it.quote == "BTC" }.associateBy { it.base }
-        val pairs = usdMarkets(all).mapNotNull { u -> btc[u.base]?.let { u to it } }
+        val btcPairs = all.filter { it.quote == "BTC" }.associateBy { it.base }
+        val coins = universe(all).filter { it.base != "BTC" }
+        val btcUsd = all.firstOrNull { it.symbol == "BTCUSDT" } ?: all.first { it.base == "BTC" && it.quote != "BTC" }
+        val btcRef = candles(btcUsd.symbol, tf) ?: throw IllegalStateException("No BTC data")
+        val btcClose = btcRef.associate { it.openTime to it.close }
         val done = AtomicInteger(0)
-        progress(0, pairs.size)
+        progress(0, coins.size)
         val result = coroutineScope {
-            pairs.map { (u, b) ->
+            coins.map { u ->
                 async {
                     val cu = candles(u.symbol, tf)
-                    val cb = candles(b.symbol, tf)
-                    progress(done.incrementAndGet(), pairs.size)
+                    val real = btcPairs[u.base]
+                    val btcCloses: List<Double>? = if (real != null) candles(real.symbol, tf)?.map { it.close }
+                    else cu?.mapNotNull { c -> btcClose[c.openTime]?.takeIf { it > 0 }?.let { c.close / it } }
+                    progress(done.incrementAndGet(), coins.size)
                     val tu = cu?.let { trendOf(it.map { x -> x.close }) } ?: return@async null
-                    val tb = cb?.let { trendOf(it.map { x -> x.close }) } ?: return@async null
-                    PairTrend(u.base, u.symbol, b.symbol, u.price, u.change, tu.first, tb.first)
+                    val tb = btcCloses?.let { trendOf(it) } ?: return@async null
+                    PairTrend(u.base, u.symbol, real?.symbol ?: "${u.base}/BTC", u.price, u.change, u.marketCap,
+                        tu.first, tb.first, tu.second, tb.second)
                 }
             }.awaitAll().filterNotNull()
         }
