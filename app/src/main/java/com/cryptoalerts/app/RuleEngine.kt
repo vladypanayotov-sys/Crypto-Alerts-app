@@ -60,7 +60,8 @@ class RuleEngine {
         for (a in alerts) {
             if (!a.enabled || a.symbol != symbol) continue
             when (a.rule) {
-                Rule.BACKBURNER -> backBurner(a)?.let { hits += it }
+                Rule.BACKBURNER -> backBurner(a, bull = true)?.let { hits += it }
+                Rule.BEAR_BACKBURNER -> backBurner(a, bull = false)?.let { hits += it }
                 Rule.SUPERSTACK -> superStack(a)?.let { hits += it }
 
                 Rule.PRICE_ABOVE ->
@@ -84,13 +85,15 @@ class RuleEngine {
         return hits
     }
 
-    // ------------------------------------------------------------------ BackBurner
+    // ------------------------------------------------------------------ BackBurner (Bull and Bear)
     /**
-     * Higher timeframe in an uptrend + lower timeframe RSI oversold = likely higher low.
-     * Ideal when the higher-timeframe candle also touches its EMA 12.
+     * Bull: higher timeframe in an uptrend + lower timeframe RSI oversold = likely higher low.
+     *       Ideal when the higher-timeframe candle dips to its EMA 12.
+     * Bear: higher timeframe in a downtrend + lower timeframe RSI overbought = bounce likely ends (lower high).
+     *       Ideal when the higher-timeframe candle bounces up to its EMA 12.
      *   1H trend ← 5m RSI · 4H ← 15m · Daily ← 1H · Weekly ← 4H · Monthly ← Daily
      */
-    private fun backBurner(a: Alert): Hit? {
+    private fun backBurner(a: Alert, bull: Boolean): Hit? {
         val hi = a.timeframe
         val lo = BB_PAIRS[hi] ?: return null
         val sLo = series(a.symbol, lo)
@@ -105,28 +108,33 @@ class RuleEngine {
             return null
         }
         val price = hc.last()
-        val uptrend = price > e21 && e12 > e21
-        val touching = live.low <= e12 * (1 + EMA_TOUCH_TOL)
-        val os = a.level
+        val inTrend = if (bull) price > e21 && e12 > e21 else price < e21 && e12 < e21
+        val touching = if (bull) live.low <= e12 * (1 + EMA_TOUCH_TOL) else live.high >= e12 * (1 - EMA_TOUCH_TOL)
+        val lvl = a.level
+        val extreme = if (bull) rsi < lvl else rsi > lvl
+        val nearExtreme = if (bull) rsi < lvl + 5 else rsi > lvl - 5
+        val recovered = if (bull) rsi > lvl + REARM_GAP else rsi < lvl - REARM_GAP
+        val trendWord = if (bull) "uptrend" else "downtrend"
 
         status[a.id] = "RSI ${tfName(lo)} ${f1(rsi)} · ${tfName(hi)} " +
-            (if (uptrend) "uptrend ✓" else "no uptrend ✗") +
+            (if (inTrend) "$trendWord ✓" else "no $trendWord ✗") +
             " · EMA12 ${fmt(e12)}" + (if (touching) " touched ✓" else "")
 
         val st = sig.getOrPut(a.id) { SigState() }
-        if (rsi > os + REARM_GAP) { st.armed = true; st.idealDone = false; return null }
-        if (!uptrend) return null
+        if (recovered) { st.armed = true; st.idealDone = false; return null }
+        if (!inTrend) return null
 
-        val base = "${a.symbol} BackBurner: ${tfName(lo)} oversold (RSI ${f1(rsi)}) in ${tfName(hi)} uptrend — " +
-            "possible ${tfName(hi)} higher low"
-        if (st.armed && rsi < os) {
+        val name = if (bull) "Bull BackBurner" else "Bear BackBurner"
+        val base = "${a.symbol} $name: ${tfName(lo)} ${if (bull) "oversold" else "overbought"} (RSI ${f1(rsi)}) " +
+            "in ${tfName(hi)} $trendWord — possible ${tfName(hi)} ${if (bull) "higher low" else "lower high"}"
+        if (st.armed && extreme) {
             st.armed = false
             st.idealDone = touching
             return Hit(a, if (touching) "⭐ $base, touching ${tfName(hi)} EMA12 ${fmt(e12)}" else base,
                 live.openTime, ideal = touching)
         }
-        // already alerted, but now price reaches EMA12 while still near oversold → upgrade to ideal
-        if (!st.armed && !st.idealDone && touching && rsi < os + 5) {
+        // already alerted, but now price reaches EMA12 while RSI is still near the extreme → upgrade to ideal
+        if (!st.armed && !st.idealDone && touching && nearExtreme) {
             st.idealDone = true
             return Hit(a, "⭐ $base, now touching ${tfName(hi)} EMA12 ${fmt(e12)}", live.openTime, ideal = true)
         }
