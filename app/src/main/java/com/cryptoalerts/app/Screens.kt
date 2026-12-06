@@ -178,6 +178,11 @@ private fun trendColor(t: Trend) = when (t) {
 }
 private fun pct(v: Double) = String.format(java.util.Locale.US, "%+.2f%%", v)
 
+private fun cap(v: Double) = when {
+    v >= 1e9 -> String.format(java.util.Locale.US, "\$%.1fB", v / 1e9)
+    else -> String.format(java.util.Locale.US, "\$%.0fM", v / 1e6)
+}
+
 @Composable
 private fun CoinRow(title: String, price: Double, change: Double, detail: @Composable () -> Unit, onClick: () -> Unit) {
     Card(
@@ -239,25 +244,28 @@ fun CompassScreen(onBack: () -> Unit, onAddAlert: (Alert) -> Unit) {
         Spacer(Modifier.height(10.dp))
 
         when {
-            tf == null -> Hint("Pick Bull or Bear, then a timeframe, to see every Binance coin " +
-                "in an ${if (bull) "uptrend" else "downtrend"} on that timeframe.")
+            tf == null -> Hint("Pick Bull or Bear, then a timeframe, to see the 20 strongest Binance coins " +
+                "in an ${if (bull) "uptrend" else "downtrend"} on that timeframe (market cap ≥ \$20M).")
             scan.loading -> ScanProgress(scan.done, scan.total)
             scan.error != null -> Hint(scan.error)
             scan.items != null -> {
                 val want = if (bull) Trend.UP else Trend.DOWN
-                val list = scan.items.filter { it.trend == want }
+                // Strength = how far price is from its EMA21 in the trend direction
+                val all = scan.items.filter { it.trend == want }
                     .sortedByDescending { if (bull) it.distPct else -it.distPct }
+                val list = all.take(Scanner.TOP)
                 Text(
-                    "${list.size} of ${scan.items.size} coins in a ${tf.label} ${if (bull) "uptrend" else "downtrend"}",
+                    "Top ${list.size} strongest ${tf.label} ${if (bull) "uptrends" else "downtrends"}",
                     fontWeight = FontWeight.Bold, color = if (bull) Bull else Bear
                 )
-                Text("Strongest first · tap a coin to set a ${if (bull) "Bull" else "Bear"} BackBurner alert",
+                Text("${all.size} of ${scan.items.size} coins (market cap ≥ \$20M) are in this trend · " +
+                    "tap a coin to set a ${if (bull) "Bull" else "Bear"} BackBurner alert",
                     fontSize = 12.sp, color = Color.Gray)
                 Spacer(Modifier.height(8.dp))
                 LazyColumn(verticalArrangement = Arrangement.spacedBy(6.dp), contentPadding = PaddingValues(bottom = 24.dp)) {
                     items(list, key = { it.symbol }) { c ->
                         CoinRow(c.base, c.price, c.change, detail = {
-                            Text("${c.symbol} · ${pct(c.distPct)} vs EMA21", fontSize = 12.sp, color = Color.Gray)
+                            Text("MC ${cap(c.marketCap)} · ${pct(c.distPct)} vs EMA21", fontSize = 12.sp, color = Color.Gray)
                         }, onClick = { onAddAlert(backBurnerDraft(c.symbol, bull, tf)) })
                     }
                 }
@@ -288,27 +296,33 @@ fun SpotlightScreen(onBack: () -> Unit, onAddAlert: (Alert) -> Unit) {
             tf == null -> Hint(
                 if (up) "Uptrend: coins in an uptrend on BOTH their USDT/USDC chart and their BTC chart — " +
                     "solid trending foundations. Pick a timeframe."
-                else "Downtrend: coins whose USDT/USDC trend and BTC trend point in opposite directions — " +
-                    "a possible bounce against the trend. Pick a timeframe."
+                else "Downtrend: alts in a confirmed downtrend on their USDT/USDC chart whose BTC chart " +
+                    "does NOT confirm the downtrend — strong against BTC, a potential reversal. Pick a timeframe."
             )
             scan.loading -> ScanProgress(scan.done, scan.total)
             scan.error != null -> Hint(scan.error)
             scan.items != null -> {
-                val list = if (up) scan.items.filter { it.usdTrend == Trend.UP && it.btcTrend == Trend.UP }
-                else scan.items.filter {
-                    (it.usdTrend == Trend.UP && it.btcTrend == Trend.DOWN) || (it.usdTrend == Trend.DOWN && it.btcTrend == Trend.UP)
-                }
+                // Uptrend: up on BOTH charts, strongest = furthest above EMA21 on both combined.
+                // Downtrend (potential reversal): confirmed DOWNTREND on the USDT/USDC chart,
+                // but the BTC chart does NOT confirm the downtrend (up or sideways) = strong vs BTC.
+                // Strongest = biggest gap between the BTC chart and the USD chart.
+                val all = if (up) scan.items.filter { it.usdTrend == Trend.UP && it.btcTrend == Trend.UP }
+                    .sortedByDescending { it.usdDist + it.btcDist }
+                else scan.items.filter { it.usdTrend == Trend.DOWN && it.btcTrend != Trend.DOWN }
+                    .sortedByDescending { it.btcDist - it.usdDist }
+                val list = all.take(Scanner.TOP)
                 Text(
-                    if (up) "${list.size} coins up on both USD and BTC charts · ${tf.label}"
-                    else "${list.size} coins with opposite USD and BTC trends · ${tf.label}",
+                    if (up) "Top ${list.size} strongest: up on both USD and BTC charts · ${tf.label}"
+                    else "Top ${list.size} potential reversals: USD downtrend, BTC not · ${tf.label}",
                     fontWeight = FontWeight.Bold, color = if (up) Bull else Bear
                 )
-                Text("${scan.items.size} coins have both pairs on Binance · tap a coin to set an alert",
+                Text("${all.size} of ${scan.items.size} coins (market cap ≥ \$20M) match · tap a coin to set an alert",
                     fontSize = 12.sp, color = Color.Gray)
                 Spacer(Modifier.height(8.dp))
                 LazyColumn(verticalArrangement = Arrangement.spacedBy(6.dp), contentPadding = PaddingValues(bottom = 24.dp)) {
                     items(list, key = { it.base }) { c ->
                         CoinRow(c.base, c.price, c.change, detail = {
+                            Text("MC ${cap(c.marketCap)}", fontSize = 12.sp, color = Color.Gray)
                             Row {
                                 Text("${c.usdSymbol.removePrefix(c.base)} ${trendChip(c.usdTrend)}",
                                     fontSize = 13.sp, color = trendColor(c.usdTrend), fontWeight = FontWeight.Bold)
