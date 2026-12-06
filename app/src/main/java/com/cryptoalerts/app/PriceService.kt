@@ -47,12 +47,37 @@ class PriceService : Service() {
         private const val WS_BASE = "wss://data-stream.binance.vision/stream?streams="
         private const val REST_BASE = "https://data-api.binance.vision/api/v3/klines"
 
+        private const val PREFS = "monitor"
+        private const val KEY_WANTED = "wanted"
+
+        /** True when the user switched Live on and has not tapped Stop since. */
+        fun wanted(ctx: Context) = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY_WANTED, false)
+
+        private fun setWanted(ctx: Context, on: Boolean) =
+            ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putBoolean(KEY_WANTED, on).apply()
+
         fun start(ctx: Context) {
-            ctx.startForegroundService(Intent(ctx, PriceService::class.java).setAction(ACTION_START))
+            setWanted(ctx, true)
+            launch(ctx)
         }
 
+        /** Only the Stop button calls this, so Live stays off only when the user chose it. */
         fun stop(ctx: Context) {
+            setWanted(ctx, false)
             ctx.startService(Intent(ctx, PriceService::class.java).setAction(ACTION_STOP))
+        }
+
+        /** Brings Live back after an app update, a phone restart, or the phone closing it to save battery. */
+        fun ensureRunning(ctx: Context) {
+            if (wanted(ctx) && !LivePrices.running.value) launch(ctx)
+        }
+
+        private fun launch(ctx: Context) {
+            try {
+                ctx.startForegroundService(Intent(ctx, PriceService::class.java).setAction(ACTION_START))
+            } catch (e: Exception) {
+                // Android refused a background start; it will start next time the app is opened
+            }
         }
     }
 
