@@ -1,9 +1,13 @@
 name: Build APK
 
+# Builds start only by hand, so several changes go into one build.
 on:
-  push:
-    branches: [main]
   workflow_dispatch:
+    inputs:
+      notes:
+        description: "What is new in this version"
+        required: false
+        default: ""
 
 permissions:
   contents: write
@@ -56,6 +60,6 @@ jobs:
         with:
           tag_name: build-${{ github.run_number }}
           name: Build ${{ github.run_number }}
-          body: ${{ github.event.head_commit.message }}
+          body: ${{ inputs.notes }}
           files: CryptoAlerts-${{ github.run_number }}.apk
           make_latest: true
